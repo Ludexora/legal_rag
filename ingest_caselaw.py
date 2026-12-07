@@ -1,10 +1,10 @@
 import os
 import pickle
-import numpy as np
 import faiss
 import requests
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from sentence_transformers import SentenceTransformer
+from vector_index import build_inner_product_index
 
 from config import (
     INDEX_DIR,
@@ -49,12 +49,7 @@ def build_caselaw_index(
         print("No chunks — caselaw index not written.")
         return {"chunks_indexed": 0}
 
-    texts      = [c["text"] for c in all_chunks]
-    embeddings = embedder.encode(texts, show_progress_bar=True, normalize_embeddings=True)
-    embeddings = np.array(embeddings, dtype=np.float32)
-
-    faiss_index = faiss.IndexFlatIP(embeddings.shape[1])
-    faiss_index.add(embeddings)
+    faiss_index = build_inner_product_index([chunk["text"] for chunk in all_chunks], embedder)
 
     index_path, chunks_path, bm25_path = output_paths or (CASELAW_INDEX_PATH, CASELAW_CHUNKS_PATH, CASELAW_BM25_PATH)
     os.makedirs(os.path.dirname(index_path) or INDEX_DIR, exist_ok=True)

@@ -1,12 +1,12 @@
 import os
 import pickle
-import numpy as np
 import faiss
 import requests
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from sentence_transformers import SentenceTransformer
 
 from config import INDEX_DIR, INDEX_PATH, CHUNKS_PATH, BM25_CORPUS_PATH, API_BASE_URL, AUTH_HEADERS
+from vector_index import build_inner_product_index
 
 
 def build_index(
@@ -47,12 +47,7 @@ def build_index(
 
     print(f"Total chunks: {len(all_chunks)}")
 
-    texts      = [c["text"] for c in all_chunks]
-    embeddings = embedder.encode(texts, show_progress_bar=True, normalize_embeddings=True)
-    embeddings = np.array(embeddings, dtype=np.float32)
-
-    faiss_index = faiss.IndexFlatIP(embeddings.shape[1])
-    faiss_index.add(embeddings)
+    faiss_index = build_inner_product_index([chunk["text"] for chunk in all_chunks], embedder)
 
     index_path, chunks_path, bm25_path = output_paths or (INDEX_PATH, CHUNKS_PATH, BM25_CORPUS_PATH)
     os.makedirs(os.path.dirname(index_path) or INDEX_DIR, exist_ok=True)
