@@ -3,8 +3,8 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-API_BASE_URL = os.getenv("API_BASE_URL", "http://127.0.0.1:8001").rstrip("/")
-CLIENT_BASE_URL = os.getenv("CLIENT_BASE_URL", "https://ludexora.live").rstrip("/")
+API_BASE_URL = os.getenv("API_BASE_URL", "http://admin").rstrip("/")
+CLIENT_BASE_URL = os.getenv("CLIENT_BASE_URL", "http://chat").rstrip("/")
 API_TOKEN = os.getenv("API_TOKEN", "")
 AUTH_HEADERS = {"Authorization": f"Bearer {API_TOKEN}"}
 
@@ -21,7 +21,8 @@ ACT_SCORE_THRESHOLD = float(os.getenv("ACT_SCORE_THRESHOLD", "0.25"))
 # Per-act, how many statute chunks to surface as evidence
 EVIDENCE_TOP_K = 2
 
-INDEX_DIR = "faiss_index"
+INDEX_DIR = os.getenv("INDEX_DIR", "faiss_index")
+os.makedirs(INDEX_DIR, mode=0o750, exist_ok=True)
 
 # Statute index
 INDEX_PATH = f"{INDEX_DIR}/legal.index"

@@ -1,12 +1,15 @@
 import os
+import shutil
+import tempfile
+import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from fastapi import FastAPI, HTTPException, BackgroundTasks
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from typing import Optional
 
 from config import (
     API_BASE_URL, AUTH_HEADERS, SUMMARIZE_THRESHOLD,
-    INDEX_PATH, CHUNKS_PATH, BM25_CORPUS_PATH,
+    INDEX_DIR, INDEX_PATH, CHUNKS_PATH, BM25_CORPUS_PATH,
     CASELAW_INDEX_PATH, CASELAW_CHUNKS_PATH, CASELAW_BM25_PATH,
     ACT_INDEX_PATH, ACT_RECORDS_PATH,
 )
@@ -40,13 +43,17 @@ from discovery import run_discovery
 from legal_structure import run_structural_query, format_structural_answer
 from ingest import build_index
 from ingest_caselaw import build_caselaw_index
+from security import InMemoryRateLimitMiddleware, ServiceAuthMiddleware
 
 API_TOKEN = os.getenv("API_TOKEN", "")
 AUTH_HEADERS = {"Authorization": f"Bearer {API_TOKEN}"}
 
 check_api_token()
 
-app = FastAPI()
+is_production = os.getenv("APP_ENV", "local").lower() == "production"
+app = FastAPI(docs_url=None if is_production else "/docs", redoc_url=None if is_production else "/redoc", openapi_url=None if is_production else "/openapi.json")
+app.add_middleware(ServiceAuthMiddleware)
+app.add_middleware(InMemoryRateLimitMiddleware, requests_per_minute=int(os.getenv("RAG_REQUESTS_PER_MINUTE", "60")))
 
 if os.path.exists(INDEX_PATH):
     load_store()
@@ -56,25 +63,25 @@ load_act_store()
 
 
 class Question(BaseModel):
-    question: str
+    question: str = Field(min_length=1, max_length=3000)
 
 
 class SessionCreate(BaseModel):
-    user_id: str
-    title: Optional[str] = None
+    user_id: int = Field(gt=0)
+    title: Optional[str] = Field(default=None, max_length=255)
 
 
 class TitleUpdate(BaseModel):
-    title: str
+    title: str = Field(min_length=1, max_length=255)
 
 
 class ChatCreate(BaseModel):
-    user_message: str
-    ai_response: str
+    user_message: str = Field(min_length=1, max_length=3000)
+    ai_response: str = Field(min_length=1, max_length=100000)
 
 
 class SummaryUpdate(BaseModel):
-    summary: str
+    summary: str = Field(min_length=1, max_length=100000)
 
 
 class MarkSummarized(BaseModel):
@@ -82,6 +89,63 @@ class MarkSummarized(BaseModel):
 
 
 _law_executor = ThreadPoolExecutor(max_workers=6)
+_rebuild_lock = threading.Lock()
+
+
+def _backup_index_files(paths: list[str]) -> dict[str, str]:
+    backups = {}
+    for path in paths:
+        if os.path.exists(path):
+            backup = f"{path}.previous"
+            shutil.copy2(path, backup)
+            backups[path] = backup
+    return backups
+
+
+def _restore_index_files(paths: list[str], backups: dict[str, str]) -> None:
+    for path in paths:
+        backup = backups.get(path)
+        if backup and os.path.exists(backup):
+            os.replace(backup, path)
+        elif os.path.exists(path):
+            os.remove(path)
+
+
+def _validate_index_set(index_path: str, pickle_paths: list[str]) -> None:
+    import faiss
+    import pickle
+
+    index = faiss.read_index(index_path)
+    if index.ntotal <= 0:
+        raise ValueError("Rebuilt FAISS index is empty")
+    for path in pickle_paths:
+        with open(path, "rb") as handle:
+            value = pickle.load(handle)
+        if not value:
+            raise ValueError(f"Rebuilt index data is empty: {os.path.basename(path)}")
+
+
+def _activate_index_set(staged_paths: list[str], active_paths: list[str]) -> dict[str, str]:
+    backups = _backup_index_files(active_paths)
+    try:
+        for staged, active in zip(staged_paths, active_paths, strict=True):
+            os.replace(staged, active)
+    except Exception:
+        _restore_index_files(active_paths, backups)
+        raise
+    return backups
+
+
+@app.get("/health/live", include_in_schema=False)
+def liveness():
+    return {"status": "ok"}
+
+
+@app.get("/health/ready", include_in_schema=False)
+def readiness():
+    if not store:
+        raise HTTPException(status_code=503, detail="Statute index is not loaded")
+    return {"status": "ready", "statutes": True, "caselaw": bool(caselaw_store), "act_metadata": bool(act_store)}
 
 
 def _resolve_laws(matched: list) -> list:
@@ -318,29 +382,55 @@ def user_history(user_id: str):
 @app.post("/vectordb/rebuild-statutes")
 def rebuild_statutes():
     """Rebuild only the statute FAISS index. Does not touch case laws or act metadata."""
-    for path in [INDEX_PATH, CHUNKS_PATH, BM25_CORPUS_PATH]:
-        if os.path.exists(path):
-            os.remove(path)
-    store.clear()
-
-    result = build_index(API_BASE_URL, embedder, auth_headers=AUTH_HEADERS, build_act_metadata=False)
-    load_store()
-
-    return {"status": "rebuilt", "statute_chunks": result.get("chunks_indexed", 0)}
+    if not _rebuild_lock.acquire(blocking=False):
+        raise HTTPException(status_code=409, detail="An index rebuild is already running")
+    paths = [INDEX_PATH, CHUNKS_PATH, BM25_CORPUS_PATH]
+    staging_dir = tempfile.mkdtemp(prefix=".statutes-", dir=INDEX_DIR)
+    staged = [os.path.join(staging_dir, os.path.basename(path)) for path in paths]
+    backups = {}
+    activated = False
+    try:
+        result = build_index(API_BASE_URL, embedder, auth_headers=AUTH_HEADERS, build_act_metadata=False, output_paths=tuple(staged))
+        _validate_index_set(staged[0], staged[1:])
+        backups = _activate_index_set(staged, paths)
+        activated = True
+        load_store()
+        return {"status": "rebuilt", "statute_chunks": result.get("chunks_indexed", 0)}
+    except Exception:
+        if activated:
+            _restore_index_files(paths, backups)
+            load_store()
+        raise
+    finally:
+        shutil.rmtree(staging_dir, ignore_errors=True)
+        _rebuild_lock.release()
 
 
 @app.post("/vectordb/rebuild-caselaws")
 def rebuild_caselaw_vectordb():
     """Rebuild only the case law index without touching statute or act-metadata indexes."""
-    for path in [CASELAW_INDEX_PATH, CASELAW_CHUNKS_PATH, CASELAW_BM25_PATH]:
-        if os.path.exists(path):
-            os.remove(path)
-    caselaw_store.clear()
-
-    result = build_caselaw_index(API_BASE_URL, embedder, auth_headers=AUTH_HEADERS)
-    load_caselaw_store()
-
-    return {"status": "rebuilt", "caselaw_chunks": result.get("chunks_indexed", 0)}
+    if not _rebuild_lock.acquire(blocking=False):
+        raise HTTPException(status_code=409, detail="An index rebuild is already running")
+    paths = [CASELAW_INDEX_PATH, CASELAW_CHUNKS_PATH, CASELAW_BM25_PATH]
+    staging_dir = tempfile.mkdtemp(prefix=".caselaw-", dir=INDEX_DIR)
+    staged = [os.path.join(staging_dir, os.path.basename(path)) for path in paths]
+    backups = {}
+    activated = False
+    try:
+        result = build_caselaw_index(API_BASE_URL, embedder, auth_headers=AUTH_HEADERS, output_paths=tuple(staged))
+        _validate_index_set(staged[0], staged[1:])
+        backups = _activate_index_set(staged, paths)
+        activated = True
+        load_caselaw_store()
+        return {"status": "rebuilt", "caselaw_chunks": result.get("chunks_indexed", 0)}
+    except Exception:
+        if activated:
+            _restore_index_files(paths, backups)
+            load_caselaw_store()
+        raise
+    finally:
+        shutil.rmtree(staging_dir, ignore_errors=True)
+        _rebuild_lock.release()
 
 
 @app.post("/vectordb/warm-structure-cache")
@@ -376,20 +466,28 @@ def rebuild_act_metadata():
     Regenerate AI metadata for all acts and rebuild only the act-level FAISS index.
     Does not touch the statute or case-law indexes.
     """
-    for path in [ACT_INDEX_PATH, ACT_RECORDS_PATH]:
-        if os.path.exists(path):
-            os.remove(path)
-    act_store.clear()
-
-    from metadata_gen import generate_and_store_all, fetch_all_metadata
-
-    count   = generate_and_store_all(skip_existing=False)
-    records = fetch_all_metadata()
-    build_act_store(records)
-    load_act_store()
-
-    return {
-        "status":          "rebuilt",
-        "acts_generated":  count,
-        "acts_indexed":    len(act_store.get("records", [])),
-    }
+    if not _rebuild_lock.acquire(blocking=False):
+        raise HTTPException(status_code=409, detail="An index rebuild is already running")
+    paths = [ACT_INDEX_PATH, ACT_RECORDS_PATH]
+    staging_dir = tempfile.mkdtemp(prefix=".metadata-", dir=INDEX_DIR)
+    staged = [os.path.join(staging_dir, os.path.basename(path)) for path in paths]
+    backups = {}
+    activated = False
+    try:
+        from metadata_gen import generate_and_store_all, fetch_all_metadata
+        count = generate_and_store_all(skip_existing=False)
+        records = fetch_all_metadata()
+        build_act_store(records, index_path=staged[0], records_path=staged[1], activate=False)
+        _validate_index_set(staged[0], staged[1:])
+        backups = _activate_index_set(staged, paths)
+        activated = True
+        load_act_store()
+        return {"status": "rebuilt", "acts_generated": count, "acts_indexed": len(act_store.get("records", []))}
+    except Exception:
+        if activated:
+            _restore_index_files(paths, backups)
+            load_act_store()
+        raise
+    finally:
+        shutil.rmtree(staging_dir, ignore_errors=True)
+        _rebuild_lock.release()

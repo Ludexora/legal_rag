@@ -14,6 +14,7 @@ def build_index(
     embedder: SentenceTransformer,
     auth_headers: dict | None = None,
     build_act_metadata: bool = True,
+    output_paths: tuple[str, str, str] | None = None,
 ) -> dict:
     """
     Build the statute FAISS index from all leaf nodes.
@@ -25,7 +26,7 @@ def build_index(
     headers = auth_headers or {}
     splitter = RecursiveCharacterTextSplitter(chunk_size=800, chunk_overlap=100)
 
-    resp = requests.get(f"{api_base_url}/api/v1/nodes/leaf", headers=headers)
+    resp = requests.get(f"{api_base_url}/api/v1/nodes/leaf", headers=headers, timeout=30)
     resp.raise_for_status()
     leaf_nodes = resp.json()
     print(f"Found {len(leaf_nodes)} leaf nodes")
@@ -34,7 +35,7 @@ def build_index(
     for node in leaf_nodes:
         node_id = node["node_id"]
         act_id  = node.get("act_id")
-        law_resp = requests.get(f"{api_base_url}/api/v1/nodes/{node_id}/law-path", headers=headers)
+        law_resp = requests.get(f"{api_base_url}/api/v1/nodes/{node_id}/law-path", headers=headers, timeout=30)
         law_resp.raise_for_status()
         law_text = law_resp.json()["law_text"]
         for chunk in splitter.split_text(law_text):
@@ -53,12 +54,13 @@ def build_index(
     faiss_index = faiss.IndexFlatIP(embeddings.shape[1])
     faiss_index.add(embeddings)
 
-    os.makedirs(INDEX_DIR, exist_ok=True)
-    faiss.write_index(faiss_index, INDEX_PATH)
+    index_path, chunks_path, bm25_path = output_paths or (INDEX_PATH, CHUNKS_PATH, BM25_CORPUS_PATH)
+    os.makedirs(os.path.dirname(index_path) or INDEX_DIR, exist_ok=True)
+    faiss.write_index(faiss_index, index_path)
 
-    with open(CHUNKS_PATH, "wb") as f:
+    with open(chunks_path, "wb") as f:
         pickle.dump(all_chunks, f)
-    with open(BM25_CORPUS_PATH, "wb") as f:
+    with open(bm25_path, "wb") as f:
         pickle.dump([c["text"].lower().split() for c in all_chunks], f)
 
     print("Statute index saved")
