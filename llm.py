@@ -45,7 +45,7 @@ def _init():
         raise RuntimeError(f"LLM_PROVIDER={provider} but {cfg['key_env']} is not set")
 
     _PROVIDER = provider
-    _MODEL = os.getenv("LLM_MODEL", cfg["default_model"])
+    _MODEL = os.getenv("LLM_MODEL") or cfg["default_model"]
 
     if provider == "gemini":
         from google import genai
