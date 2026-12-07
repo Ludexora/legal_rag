@@ -5,6 +5,7 @@ import numpy as np
 from fastapi import HTTPException
 from rank_bm25 import BM25Okapi
 from sentence_transformers import SentenceTransformer, CrossEncoder
+from vector_index import build_inner_product_index
 
 from config import (
     INDEX_PATH, CHUNKS_PATH, BM25_CORPUS_PATH,
@@ -82,11 +83,7 @@ def build_act_store(
         parts.append(" ".join(kws + acts + domains + subjects))
         texts.append(" ".join(filter(None, parts)))
 
-    embeddings = embedder.encode(texts, normalize_embeddings=True, show_progress_bar=True)
-    embeddings = np.array(embeddings, dtype=np.float32)
-
-    index = faiss.IndexFlatIP(embeddings.shape[1])
-    index.add(embeddings)
+    index = build_inner_product_index(texts, embedder)
 
     faiss.write_index(index, index_path)
     with open(records_path, "wb") as f:
