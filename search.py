@@ -57,7 +57,12 @@ def load_act_store() -> None:
         act_store["records"] = pickle.load(f)
 
 
-def build_act_store(metadata_records: list[dict]) -> None:
+def build_act_store(
+    metadata_records: list[dict],
+    index_path: str = ACT_INDEX_PATH,
+    records_path: str = ACT_RECORDS_PATH,
+    activate: bool = True,
+) -> None:
     """
     Build and persist the act-level FAISS index from AI metadata records.
     Each record is embedded as: title + summary + keywords + regulated_activities.
@@ -83,12 +88,13 @@ def build_act_store(metadata_records: list[dict]) -> None:
     index = faiss.IndexFlatIP(embeddings.shape[1])
     index.add(embeddings)
 
-    faiss.write_index(index, ACT_INDEX_PATH)
-    with open(ACT_RECORDS_PATH, "wb") as f:
+    faiss.write_index(index, index_path)
+    with open(records_path, "wb") as f:
         pickle.dump(metadata_records, f)
 
-    act_store["index"]   = index
-    act_store["records"] = metadata_records
+    if activate:
+        act_store["index"] = index
+        act_store["records"] = metadata_records
     print(f"[search] Act-level FAISS built with {len(metadata_records)} acts")
 
 

@@ -3,16 +3,22 @@ from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 from config import API_BASE_URL, CLIENT_BASE_URL, API_TOKEN, AUTH_HEADERS
 from llm import generate_summary
+from security import current_user_id
 
 _session = requests.Session()
 _adapter = HTTPAdapter(
     pool_connections=10,
     pool_maxsize=20,
-    max_retries=Retry(total=2, backoff_factor=0.3, status_forcelist=[502, 503, 504]),
+    max_retries=Retry(total=2, backoff_factor=0.3, status_forcelist=[502, 503, 504], allowed_methods=frozenset(["GET", "HEAD", "OPTIONS"])),
 )
 _session.mount("http://", _adapter)
 _session.mount("https://", _adapter)
 _session.headers.update(AUTH_HEADERS)
+
+
+def _identity_headers() -> dict[str, str]:
+    user_id = current_user_id.get()
+    return {"X-User-Id": user_id} if user_id else {}
 
 
 def check_api_token() -> None:
@@ -23,7 +29,7 @@ def check_api_token() -> None:
         if resp.status_code == 401:
             raise RuntimeError(f"API_TOKEN is invalid — got 401 from {API_BASE_URL}")
         resp.raise_for_status()
-        print(f"API token verified against {API_BASE_URL}")
+        print("Admin API token verified")
     except RuntimeError:
         raise
     except Exception as e:
@@ -60,6 +66,7 @@ def create_session(payload: dict) -> dict:
         resp = _session.post(
             f"{CLIENT_BASE_URL}/api/chat/sessions",
             json=payload,
+            headers=_identity_headers(),
             timeout=30,
         )
         resp.raise_for_status()
@@ -74,12 +81,13 @@ def update_session_title(session_id: str, title: str) -> dict:
         resp = _session.patch(
             f"{CLIENT_BASE_URL}/api/chat/sessions/{session_id}/title",
             json={"title": title},
+            headers=_identity_headers(),
             timeout=30,
         )
         resp.raise_for_status()
         return resp.json()
     except Exception as e:
-        print(f"[warn] update_session_title {session_id}: {e}")
+        print(f"[warn] update_session_title failed: {type(e).__name__}")
         return {}
 
 
@@ -88,17 +96,19 @@ def store_chat(session_id: str, user_message: str, ai_response: str) -> None:
         resp = _session.post(
             f"{CLIENT_BASE_URL}/api/chat/sessions/{session_id}/chats",
             json={"chat_session_id": session_id, "user_message": user_message, "ai_response": ai_response},
+            headers=_identity_headers(),
             timeout=(5, 10),
         )
         resp.raise_for_status()
     except Exception as e:
-        print(f"[warn] store_chat {session_id}: {e}")
+        print(f"[warn] store_chat failed: {type(e).__name__}")
 
 
 def get_chats(session_id: str) -> list:
     try:
         resp = _session.get(
             f"{CLIENT_BASE_URL}/api/chat/sessions/{session_id}/chats",
+            headers=_identity_headers(),
             timeout=30,
         )
         resp.raise_for_status()
@@ -113,6 +123,7 @@ def clear_chats(session_id: str) -> None:
     try:
         resp = _session.delete(
             f"{CLIENT_BASE_URL}/api/chat/sessions/{session_id}/chats",
+            headers=_identity_headers(),
             timeout=30,
         )
         resp.raise_for_status()
@@ -124,6 +135,7 @@ def fetch_chat_count(session_id: str):
     try:
         resp = _session.get(
             f"{CLIENT_BASE_URL}/api/chat/sessions/{session_id}/count",
+            headers=_identity_headers(),
             timeout=(5, 10),
         )
         resp.raise_for_status()
@@ -138,6 +150,7 @@ def get_history(user_id: str) -> list:
     try:
         resp = _session.get(
             f"{CLIENT_BASE_URL}/api/chat/history/{user_id}",
+            headers=_identity_headers(),
             timeout=30,
         )
         resp.raise_for_status()
@@ -152,6 +165,7 @@ def fetch_session_summary(session_id: str):
     try:
         resp = _session.get(
             f"{CLIENT_BASE_URL}/api/chat/sessions/{session_id}/summary",
+            headers=_identity_headers(),
             timeout=30,
         )
         if resp.status_code == 404:
@@ -168,6 +182,7 @@ def fetch_unsummarized_chats(session_id: str) -> list:
     try:
         resp = _session.get(
             f"{CLIENT_BASE_URL}/api/chat/sessions/{session_id}/chats",
+            headers=_identity_headers(),
             timeout=30,
         )
         resp.raise_for_status()
@@ -183,6 +198,7 @@ def update_session_summary(session_id: str, summary: str) -> None:
         resp = _session.patch(
             f"{CLIENT_BASE_URL}/api/chat/sessions/{session_id}/summary",
             json={"summary": summary},
+            headers=_identity_headers(),
             timeout=(5, 10),
         )
         resp.raise_for_status()
@@ -197,6 +213,7 @@ def mark_chats_summarized(chat_ids: list) -> None:
         resp = _session.patch(
             f"{CLIENT_BASE_URL}/api/chat/mark-summarized",
             json={"chat_ids": chat_ids},
+            headers=_identity_headers(),
             timeout=(5, 10),
         )
         resp.raise_for_status()

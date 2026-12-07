@@ -22,10 +22,11 @@ def build_caselaw_index(
     api_base_url: str,
     embedder: SentenceTransformer,
     auth_headers: dict | None = None,
+    output_paths: tuple[str, str, str] | None = None,
 ) -> dict:
     headers = auth_headers or {}
 
-    resp = requests.get(f"{api_base_url}/api/v1/case-laws", headers=headers)
+    resp = requests.get(f"{api_base_url}/api/v1/case-laws", headers=headers, timeout=30)
     resp.raise_for_status()
     cases = resp.json()
     print(f"Found {len(cases)} active case laws")
@@ -55,12 +56,13 @@ def build_caselaw_index(
     faiss_index = faiss.IndexFlatIP(embeddings.shape[1])
     faiss_index.add(embeddings)
 
-    os.makedirs(INDEX_DIR, exist_ok=True)
-    faiss.write_index(faiss_index, CASELAW_INDEX_PATH)
+    index_path, chunks_path, bm25_path = output_paths or (CASELAW_INDEX_PATH, CASELAW_CHUNKS_PATH, CASELAW_BM25_PATH)
+    os.makedirs(os.path.dirname(index_path) or INDEX_DIR, exist_ok=True)
+    faiss.write_index(faiss_index, index_path)
 
-    with open(CASELAW_CHUNKS_PATH, "wb") as f:
+    with open(chunks_path, "wb") as f:
         pickle.dump(all_chunks, f)
-    with open(CASELAW_BM25_PATH, "wb") as f:
+    with open(bm25_path, "wb") as f:
         pickle.dump([c["text"].lower().split() for c in all_chunks], f)
 
     print("Caselaw index saved.")

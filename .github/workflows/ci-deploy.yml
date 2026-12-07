@@ -1,0 +1,45 @@
+name: CI and deploy
+on:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      deploy:
+        description: Deploy this image to production
+        type: boolean
+        default: false
+permissions:
+  contents: read
+  id-token: write
+concurrency:
+  group: legal-rag-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  test-build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.11', cache: pip}
+      - run: pip install -r requirements.txt pip-audit==2.10.0
+      - run: pip-audit -r requirements.txt
+      - run: python -m compileall -q .
+      - run: python -m pytest -q
+      - uses: docker/setup-buildx-action@v3
+      - uses: aws-actions/configure-aws-credentials@v4
+        if: github.event_name == 'workflow_dispatch'
+        with: {role-to-assume: '${{ vars.AWS_BUILD_ROLE_ARN }}', aws-region: '${{ vars.AWS_REGION }}'}
+      - uses: aws-actions/amazon-ecr-login@v2
+        if: github.event_name == 'workflow_dispatch'
+        id: ecr
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: ${{ github.event_name == 'workflow_dispatch' }}
+          tags: ${{ github.event_name == 'workflow_dispatch' && format('{0}/{1}:{2}', steps.ecr.outputs.registry, vars.ECR_REPOSITORY, github.sha) || format('legal-rag:{0}', github.sha) }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: Deploy through SSM
+        if: github.event_name == 'workflow_dispatch' && inputs.deploy
+        env:
+          IMAGE: ${{ steps.ecr.outputs.registry }}/${{ vars.ECR_REPOSITORY }}:${{ github.sha }}
+        run: aws ssm send-command --instance-ids "${{ vars.EC2_INSTANCE_ID }}" --document-name AWS-RunShellScript --parameters commands="sudo /opt/ludexora/infrastructure/scripts/deploy-service.sh rag '$IMAGE'" --cloud-watch-output-config CloudWatchOutputEnabled=true
