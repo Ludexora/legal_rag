@@ -20,7 +20,7 @@ jobs:
         run: |
           # Match the patched setuptools version in the production Dockerfile.
           python -m pip install --upgrade setuptools==84.1.0
-          python -m pip install -r requirements.txt pip-audit==2.10.0
+          python -m pip install -r requirements-dev.txt pip-audit==2.10.0
       - run: python -m pip_audit
       - run: python -m compileall -q .
       - run: python -m pytest -q
@@ -30,8 +30,33 @@ jobs:
           context: .
           platforms: linux/amd64
           push: false
+          load: true
+          tags: ludexora-rag-ci:${{ github.sha }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+      - name: Scan production image with Trivy
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: ludexora-rag-ci:${{ github.sha }}
+          format: json
+          output: trivy-results.json
+          scanners: vuln
+          vuln-type: os,library
+          severity: UNKNOWN,LOW,MEDIUM,HIGH,CRITICAL
+          ignore-unfixed: false
+          exit-code: '0'
+      - name: Upload complete Trivy report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: trivy-rag-${{ github.sha }}
+          path: trivy-results.json
+          retention-days: 14
+      - name: Block Critical and High vulnerabilities
+        shell: bash
+        run: |
+          jq -r '.Results[]?.Vulnerabilities[]? | select(.Severity == "CRITICAL" or .Severity == "HIGH") | [.Severity, .VulnerabilityID, .PkgName, .InstalledVersion, (.FixedVersion // "no fix")] | @tsv' trivy-results.json
+          test "$(jq '[.Results[]?.Vulnerabilities[]? | select(.Severity == "CRITICAL" or .Severity == "HIGH")] | length' trivy-results.json)" -eq 0
 
   publish:
     if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
