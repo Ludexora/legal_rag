@@ -7,6 +7,9 @@ API_BASE_URL = os.getenv("API_BASE_URL", "http://admin").rstrip("/")
 CLIENT_BASE_URL = os.getenv("CLIENT_BASE_URL", "http://chat").rstrip("/")
 API_TOKEN = os.getenv("API_TOKEN", "")
 AUTH_HEADERS = {"Authorization": f"Bearer {API_TOKEN}"}
+# Chat's internal API uses the shared RAG service token, separate from Admin.
+_chat_token = os.getenv("RAG_INBOUND_TOKEN", "")
+CHAT_AUTH_HEADERS = {"Authorization": f"Bearer {_chat_token}"} if _chat_token else {}
 
 CANDIDATE_K = 20
 TOP_K = 3

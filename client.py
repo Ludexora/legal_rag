@@ -1,7 +1,7 @@
 import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
-from config import API_BASE_URL, CLIENT_BASE_URL, API_TOKEN, AUTH_HEADERS
+from config import API_BASE_URL, CLIENT_BASE_URL, API_TOKEN, AUTH_HEADERS, CHAT_AUTH_HEADERS
 from llm import generate_summary
 from security import current_user_id
 
@@ -14,6 +14,11 @@ _adapter = HTTPAdapter(
 _session.mount("http://", _adapter)
 _session.mount("https://", _adapter)
 _session.headers.update(AUTH_HEADERS)
+
+_chat_session = requests.Session()
+_chat_session.mount("http://", _adapter)
+_chat_session.mount("https://", _adapter)
+_chat_session.headers.update(CHAT_AUTH_HEADERS)
 
 
 def _identity_headers() -> dict[str, str]:
@@ -63,7 +68,7 @@ def fetch_law_with_context(node_id: str) -> dict:
 
 def create_session(payload: dict) -> dict:
     try:
-        resp = _session.post(
+        resp = _chat_session.post(
             f"{CLIENT_BASE_URL}/api/chat/sessions",
             json=payload,
             headers=_identity_headers(),
@@ -78,7 +83,7 @@ def create_session(payload: dict) -> dict:
 
 def update_session_title(session_id: str, title: str) -> dict:
     try:
-        resp = _session.patch(
+        resp = _chat_session.patch(
             f"{CLIENT_BASE_URL}/api/chat/sessions/{session_id}/title",
             json={"title": title},
             headers=_identity_headers(),
@@ -93,7 +98,7 @@ def update_session_title(session_id: str, title: str) -> dict:
 
 def store_chat(session_id: str, user_message: str, ai_response: str) -> None:
     try:
-        resp = _session.post(
+        resp = _chat_session.post(
             f"{CLIENT_BASE_URL}/api/chat/sessions/{session_id}/chats",
             json={"chat_session_id": session_id, "user_message": user_message, "ai_response": ai_response},
             headers=_identity_headers(),
@@ -106,7 +111,7 @@ def store_chat(session_id: str, user_message: str, ai_response: str) -> None:
 
 def get_chats(session_id: str) -> list:
     try:
-        resp = _session.get(
+        resp = _chat_session.get(
             f"{CLIENT_BASE_URL}/api/chat/sessions/{session_id}/chats",
             headers=_identity_headers(),
             timeout=30,
@@ -121,7 +126,7 @@ def get_chats(session_id: str) -> list:
 
 def clear_chats(session_id: str) -> None:
     try:
-        resp = _session.delete(
+        resp = _chat_session.delete(
             f"{CLIENT_BASE_URL}/api/chat/sessions/{session_id}/chats",
             headers=_identity_headers(),
             timeout=30,
@@ -133,7 +138,7 @@ def clear_chats(session_id: str) -> None:
 
 def fetch_chat_count(session_id: str):
     try:
-        resp = _session.get(
+        resp = _chat_session.get(
             f"{CLIENT_BASE_URL}/api/chat/sessions/{session_id}/count",
             headers=_identity_headers(),
             timeout=(5, 10),
@@ -148,7 +153,7 @@ def fetch_chat_count(session_id: str):
 
 def get_history(user_id: str) -> list:
     try:
-        resp = _session.get(
+        resp = _chat_session.get(
             f"{CLIENT_BASE_URL}/api/chat/history/{user_id}",
             headers=_identity_headers(),
             timeout=30,
@@ -163,7 +168,7 @@ def get_history(user_id: str) -> list:
 
 def fetch_session_summary(session_id: str):
     try:
-        resp = _session.get(
+        resp = _chat_session.get(
             f"{CLIENT_BASE_URL}/api/chat/sessions/{session_id}/summary",
             headers=_identity_headers(),
             timeout=30,
@@ -180,7 +185,7 @@ def fetch_session_summary(session_id: str):
 
 def fetch_unsummarized_chats(session_id: str) -> list:
     try:
-        resp = _session.get(
+        resp = _chat_session.get(
             f"{CLIENT_BASE_URL}/api/chat/sessions/{session_id}/chats",
             headers=_identity_headers(),
             timeout=30,
@@ -195,7 +200,7 @@ def fetch_unsummarized_chats(session_id: str) -> list:
 
 def update_session_summary(session_id: str, summary: str) -> None:
     try:
-        resp = _session.patch(
+        resp = _chat_session.patch(
             f"{CLIENT_BASE_URL}/api/chat/sessions/{session_id}/summary",
             json={"summary": summary},
             headers=_identity_headers(),
@@ -210,7 +215,7 @@ def mark_chats_summarized(chat_ids: list) -> None:
     if not chat_ids:
         return
     try:
-        resp = _session.patch(
+        resp = _chat_session.patch(
             f"{CLIENT_BASE_URL}/api/chat/mark-summarized",
             json={"chat_ids": chat_ids},
             headers=_identity_headers(),
