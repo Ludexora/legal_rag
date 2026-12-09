@@ -54,9 +54,7 @@ jobs:
           retention-days: 14
       - name: Block Critical and High vulnerabilities
         shell: bash
-        run: |
-          jq -r '.Results[]?.Vulnerabilities[]? | select(.Severity == "CRITICAL" or .Severity == "HIGH") | [.Severity, .VulnerabilityID, .PkgName, .InstalledVersion, (.FixedVersion // "no fix")] | @tsv' trivy-results.json
-          test "$(jq '[.Results[]?.Vulnerabilities[]? | select(.Severity == "CRITICAL" or .Severity == "HIGH")] | length' trivy-results.json)" -eq 0
+        run: .github/scripts/enforce-trivy-gate.sh trivy-results.json
 
   publish:
     if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
