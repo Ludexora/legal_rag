@@ -2,10 +2,12 @@ import os
 import shutil
 import tempfile
 import threading
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
+from time import perf_counter
 from fastapi import FastAPI, HTTPException, BackgroundTasks
 from pydantic import BaseModel, Field
-from typing import Optional
+from typing import Literal, Optional
 
 from config import (
     API_BASE_URL, AUTH_HEADERS, SUMMARIZE_THRESHOLD,
@@ -16,11 +18,10 @@ from config import (
 from search import (
     embedder, store, caselaw_store, act_store,
     load_store, load_caselaw_store, load_act_store, require_store,
-    build_act_store, hybrid_search, chunk_node_id,
+    build_act_store, hybrid_search,
 )
 from client import (
     check_api_token,
-    fetch_full_law,
     fetch_law_with_context,
     create_session,
     update_session_title,
@@ -36,7 +37,8 @@ from client import (
     run_summarize_job,
     refresh_act_statistics,
 )
-from llm import generate_answer, generate_discovery_answer
+from llm import generate_answer, generate_discovery_answer, usage_log
+from evidence import answer_from_hits
 from intent import classify_intent, is_discovery_intent, is_structural_intent
 from prompt_enhancer import is_harmful_query, needs_history, get_refusal_response
 from discovery import run_discovery
@@ -44,6 +46,7 @@ from legal_structure import run_structural_query, format_structural_answer
 from ingest import build_index
 from ingest_caselaw import build_caselaw_index
 from security import InMemoryRateLimitMiddleware, ServiceAuthMiddleware
+import prompt_capture
 
 API_TOKEN = os.getenv("API_TOKEN", "")
 AUTH_HEADERS = {"Authorization": f"Bearer {API_TOKEN}"}
@@ -62,8 +65,31 @@ load_caselaw_store()
 load_act_store()
 
 
+class HistoryTurn(BaseModel):
+    user_message: str = Field(default="", max_length=3000)
+    ai_response: str = Field(default="", max_length=100000)
+
+
+class HistorySnapshot(BaseModel):
+    use_history: Optional[bool] = None  # None: decide from the question, as a normal request does
+    recent_chats: list[HistoryTurn] = Field(default_factory=list, max_length=50)
+    summary: Optional[str] = Field(default=None, max_length=100000)
+
+
+class Comparison(BaseModel):
+    """Explicit re-run of a saved question in another mode (Prompt Analysis).
+
+    The conversation history is the snapshot captured with the original answer, so both runs
+    see the same history; the result is returned to Laravel and never stored by this service,
+    so it cannot enter the conversation's own history.
+    """
+    history: HistorySnapshot
+
+
 class Question(BaseModel):
     question: str = Field(min_length=1, max_length=3000)
+    context_mode: Literal["light", "advanced"] = "advanced"
+    comparison: Optional[Comparison] = None
 
 
 class SessionCreate(BaseModel):
@@ -88,7 +114,6 @@ class MarkSummarized(BaseModel):
     chat_ids: list[int]
 
 
-_law_executor = ThreadPoolExecutor(max_workers=6)
 _rebuild_lock = threading.Lock()
 
 
@@ -148,53 +173,6 @@ def readiness():
     return {"status": "ready", "statutes": True, "caselaw": bool(caselaw_store), "act_metadata": bool(act_store)}
 
 
-def _resolve_laws(matched: list) -> list:
-    """
-    Resolve matched chunks to full context objects.
-    Statute chunks: fetch law_text + cross-references from legal_admin.
-    Case law chunks: return the chunk dict directly (already has all context needed).
-    Returns a mixed list of str (statute) and dict (caselaw) for llm.py formatting.
-    """
-    statute_ids = []
-    caselaw_chunks = []
-    seen = set()
-
-    for c in matched:
-        if isinstance(c, dict) and c.get("source") == "caselaw":
-            key = f"cl_{c.get('case_law_id')}_{c.get('section_type')}"
-            if key not in seen:
-                seen.add(key)
-                caselaw_chunks.append(c)
-        else:
-            nid = chunk_node_id(c)
-            if nid and nid not in seen:
-                seen.add(nid)
-                statute_ids.append(nid)
-
-    results = []
-
-    if statute_ids:
-        futures = {_law_executor.submit(fetch_law_with_context, nid): nid for nid in statute_ids}
-        primary_laws = []
-        ref_laws = []
-        seen_refs = set(seen)
-
-        for future in as_completed(futures):
-            ctx = future.result()
-            if ctx.get("law_text"):
-                primary_laws.append(ctx["law_text"])
-            for ref in ctx.get("cross_references", []):
-                ref_id = str(ref.get("node_id", ""))
-                if ref_id and ref_id not in seen_refs and ref.get("law_text"):
-                    seen_refs.add(ref_id)
-                    ref_laws.append(ref["law_text"])
-
-        results.extend(primary_laws + ref_laws)
-
-    results.extend(caselaw_chunks)
-    return results
-
-
 # ── Session management ──────────────────────────────────────────────────────
 
 @app.post("/sessions")
@@ -216,9 +194,9 @@ def update_title(session_id: str, body: TitleUpdate):
 _io_executor = ThreadPoolExecutor(max_workers=4)
 
 
-def _post_answer(session_id: str, user_message: str, answer: str) -> None:
+def _post_answer(session_id: str, user_message: str, answer: str, metadata: dict) -> None:
     """Background: persist chat then trigger summarisation if threshold reached."""
-    store_chat(session_id, user_message, answer)
+    store_chat(session_id, user_message, answer, metadata)
     count = fetch_chat_count(session_id)
     if count is not None and count >= SUMMARIZE_THRESHOLD:
         run_summarize_job(session_id)
@@ -226,25 +204,74 @@ def _post_answer(session_id: str, user_message: str, answer: str) -> None:
 
 @app.post("/sessions/{session_id}/ask")
 def session_ask(session_id: str, question: Question, background_tasks: BackgroundTasks):
+    start = perf_counter()
+    calls = []
+    token = usage_log.set(calls)
+    capture_token = prompt_capture.start()
+    try:
+        result = _answer_question(session_id, question)
+        diagnostics = result.setdefault("diagnostics", {"executed_mode": None, "status": result["intent"]})
+        diagnostics["total_ms"] = round((perf_counter() - start) * 1000, 2)
+        prompt_messages, prompt_metadata = prompt_capture.build(question.question, question.context_mode, result)
+    finally:
+        prompt_capture.capture_log.reset(capture_token)
+        usage_log.reset(token)
+    diagnostics.setdefault("context_items", len(result.get("full_laws", [])))
+    diagnostics["provider_calls"] = calls
+    for field in ("input_tokens", "output_tokens"):
+        diagnostics[field] = sum(call[field] for call in calls) if calls and all(
+            call[field] is not None for call in calls
+        ) else None
+    # input/output_tokens are provider-reported (all LLM calls, including intent classification);
+    # estimated_legal_context_tokens is a local estimate and is labelled as such.
+    diagnostics["token_source"] = "provider" if diagnostics["input_tokens"] is not None else "unavailable"
+    if prompt_metadata.get("provider_usage"):
+        prompt_metadata["provider_usage"].update(
+            all_calls_input_tokens=diagnostics["input_tokens"], all_calls_output_tokens=diagnostics["output_tokens"])
+    record = {
+        "context_mode": question.context_mode,
+        "context_status": diagnostics["status"],
+        "context_details": {"sources": result["full_laws"], "diagnostics": diagnostics},
+        "llm_prompt_messages": prompt_messages,
+        "prompt_metadata": prompt_metadata,
+    }
+    if question.comparison:
+        # Returned only to the authenticated chat backend, which stores it as a comparison run.
+        return {**result, "comparison_record": record}
+    background_tasks.add_task(_post_answer, session_id, question.question, result["answer"], record)
+    return result
+
+
+def _answer_question(session_id, question):
     require_store()
 
     if is_harmful_query(question.question):
         refusal = get_refusal_response()
-        background_tasks.add_task(_post_answer, session_id, question.question, refusal)
-        return {"answer": refusal, "intent": "harmful", "full_laws": []}
+        return {"answer": refusal, "intent": "harmful", "full_laws": [], "context_mode": question.context_mode,
+                "diagnostics": {"route": "refusal", "executed_mode": question.context_mode, "status": "refused"}}
 
-    intent = classify_intent(question.question)
+    with prompt_capture.purpose("intent_classification"):
+        intent = classify_intent(question.question)
 
-    if is_structural_intent(intent):
+    # Routing is the same in both modes except for the structural route below.
+    #  - structural: deterministic counts/lists computed from the legal database (MySQL via
+    #    legal_admin). That is database access beyond retrieval, so it is Advanced-only; in Light
+    #    these questions use the standard chunk pipeline.
+    #  - discovery: act-level vector index only (no database expansion), so it runs in both modes.
+    # diagnostics.route records which path ran, so mode comparisons can separate routing
+    # differences from evidence differences.
+    if question.context_mode == "advanced" and is_structural_intent(intent):
         # ── Structural pipeline (count / list WITHIN a named Act) ───────────
+        start = perf_counter()
         structural_result = run_structural_query(question.question, intent)
         answer = format_structural_answer(structural_result)
-
-        background_tasks.add_task(_post_answer, session_id, question.question, answer)
 
         return {
             "answer":  answer,
             "intent":  intent,
+            "context_mode": question.context_mode,
+            "diagnostics": {"route": "structural", "executed_mode": "advanced", "status": "structural",
+                            "expansion_ms": round((perf_counter() - start) * 1000, 2)},
             "full_laws": [
                 {
                     "source":      "structural",
@@ -261,62 +288,70 @@ def session_ask(session_id: str, question: Question, background_tasks: Backgroun
 
     if is_discovery_intent(intent) and act_store:
         # ── Discovery pipeline (count / list) ──────────────────────────────
+        start = perf_counter()
         discovery_result = run_discovery(question.question, intent)
+        retrieval_ms = round((perf_counter() - start) * 1000, 2)
+        start = perf_counter()
         try:
-            answer = generate_discovery_answer(question.question, discovery_result)
+            answer, sources, prompt_metrics = generate_discovery_answer(question.question, discovery_result)
         except Exception as e:
-            raise HTTPException(status_code=503, detail=f"LLM unavailable: {e}")
-
-        background_tasks.add_task(_post_answer, session_id, question.question, answer)
-
-        serialized_acts = [
-            {
-                "source":      "act_discovery",
-                "act_id":      a.act_id,
-                "title":       a.title,
-                "short_title": a.short_title,
-                "summary":     a.summary,
-                "score":       round(a.score, 4),
-            }
-            for a in discovery_result.acts
-        ]
+            raise HTTPException(status_code=503, detail="Could not generate a discovery answer") from e
         return {
             "answer":    answer,
             "intent":    intent,
-            "full_laws": serialized_acts,
+            "context_mode": question.context_mode,
+            "full_laws": sources,
+            "context_items": len(sources),
+            "diagnostics": {
+                "route": "discovery",
+                "executed_mode": question.context_mode,
+                "status": "reduced" if prompt_metrics["omitted_sources"] else "discovery",
+                "retrieval_ms": retrieval_ms,
+                "generation_ms": round((perf_counter() - start) * 1000, 2),
+                **prompt_metrics,
+            },
         }
 
     # ── Standard explanation pipeline ──────────────────────────────────────
-    use_history = needs_history(question.question)
+    snapshot = question.comparison.history if question.comparison else None
+    use_history = snapshot.use_history if snapshot and snapshot.use_history is not None \
+        else needs_history(question.question)
 
-    f_summary = _io_executor.submit(fetch_session_summary, session_id) if use_history else None
-    f_chats   = _io_executor.submit(fetch_unsummarized_chats, session_id) if use_history else None
-    matched   = hybrid_search(question.question)
-    summary      = f_summary.result() if f_summary else None
-    recent_chats = f_chats.result()   if f_chats   else None
+    f_summary = _io_executor.submit(copy_context().run, fetch_session_summary, session_id) \
+        if use_history and not snapshot else None
+    f_chats = _io_executor.submit(copy_context().run, fetch_unsummarized_chats, session_id) \
+        if use_history and not snapshot else None
+    if snapshot:
+        recent_chats = [turn.model_dump() for turn in snapshot.recent_chats] if use_history else None
+    else:
+        recent_chats = f_chats.result() if f_chats else None
+    # A follow-up ("what about the exception?") is retrieved together with the previous user
+    # question, so the evidence is fetched fresh for the selected mode instead of being
+    # borrowed from an earlier answer.
+    previous = (recent_chats or [{}])[-1].get("user_message") if recent_chats else None
+    retrieval_query = f"{previous}\n{question.question}" if previous else question.question
+    start = perf_counter()
+    matched = hybrid_search(retrieval_query)
+    retrieval_ms = round((perf_counter() - start) * 1000, 2)
+    summary = (snapshot.summary if use_history else None) if snapshot else (f_summary.result() if f_summary else None)
+    prompt_capture.note("retrieved_chunks", matched)
+    prompt_capture.note("history_snapshot", {
+        "use_history": use_history,
+        "recent_chats": [{"user_message": c.get("user_message", ""), "ai_response": c.get("ai_response", "")}
+                         for c in recent_chats or []],
+        "summary": summary,
+        "source": "comparison_snapshot" if snapshot else "live",
+    })
 
-    full_laws = _resolve_laws(matched)
     try:
-        answer = generate_answer(question.question, full_laws=full_laws, summary=summary, recent_chats=recent_chats)
+        result = answer_from_hits(question.question, question.context_mode, matched, fetch_law_with_context,
+                                  generate_answer, summary, recent_chats)
     except Exception as e:
-        raise HTTPException(status_code=503, detail=f"LLM unavailable: {e}")
-
-    background_tasks.add_task(_post_answer, session_id, question.question, answer)
-
-    serialized_laws = []
-    for item in full_laws:
-        if isinstance(item, dict):
-            serialized_laws.append({
-                "source":       "caselaw",
-                "case_name":    item.get("case_name"),
-                "citation":     item.get("citation"),
-                "section_type": item.get("section_type"),
-                "text":         item.get("text", ""),
-            })
-        else:
-            serialized_laws.append({"source": "statute", "text": item})
-
-    return {"answer": answer, "intent": intent, "full_laws": serialized_laws}
+        raise HTTPException(status_code=503, detail="Could not generate an answer") from e
+    result["intent"] = intent
+    result["diagnostics"]["retrieval_ms"] = retrieval_ms
+    result["diagnostics"]["retrieval_used_history"] = bool(previous)
+    return result
 
 
 # ── Chat CRUD ───────────────────────────────────────────────────────────────

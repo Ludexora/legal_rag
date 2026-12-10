@@ -284,6 +284,39 @@ Patterns that trigger history fetch include references like "that act", "as you 
 
 ---
 
+### Context modes (Light / Advanced)
+
+`POST /sessions/{id}/ask` accepts `context_mode`: `light` or `advanced`. If it is missing, the API uses `advanced` (backward compatible). The chat browser UI defaults to `light`.
+
+| | Light | Advanced |
+|---|---|---|
+| Retrieval | Hybrid FAISS + BM25, reranked, cutoff `RERANK_MIN_SCORE` | Same |
+| Legal evidence sent to the LLM | Retrieved chunks, exact duplicates removed | Each retrieved statute node replaced by its current database record, plus other subsections of the containing provision (≤12) and direct cross-references (≤8), ≤24 database records in total, no recursion |
+| Database calls for evidence | None | One `law-context` call per distinct retrieved node (4 concurrent) |
+| Structural count/list route (database statistics) | Not used: the standard chunk pipeline answers | Used |
+| Act discovery route (act-level vector index) | Used | Used |
+
+Both modes use the same answer generator and the same prompt budget (`LLM_CONTEXT_WINDOW`, `LLM_MAX_EVIDENCE_TOKENS`, estimated tokens). Candidates are ordered retrieved records → subsections → cross-references, so trimming drops the least direct text first and lists it in `diagnostics.omitted_sources`.
+
+Advanced can only expand records that retrieval found. A provision added to the database but not yet indexed is invisible to both modes until the index is rebuilt (or it is reached as a subsection or cross-reference of a retrieved node).
+
+`diagnostics.route` is `standard`, `structural`, `discovery` or `refusal`. `diagnostics.executed_mode` is `light`, `advanced`, `advanced_partial` (some expansion failed or was trimmed) or `advanced_fallback` (no record could be expanded; retrieved chunks were used). If nothing passes the relevance cutoff, the API returns a fixed "no relevant provisions" answer without calling the LLM (`status: no_evidence`). Conversation history goes in a separate section labelled as not legal evidence. Old `[S1]` labels in earlier answers are neutralised, and a follow-up question is retrieved again together with the previous user question.
+
+### Prompt history (Prompt Analysis)
+
+Each answer's exact provider request is captured in `prompt_capture.py`. That includes the answer call and any auxiliary calls (for example intent classification). The capture goes to the chat backend together with the chat (`llm_prompt_messages`, `prompt_metadata` on `chats`) and is shown under **Prompt Analysis** in legal_chat. Users can only see their own chats there.
+
+| Setting | Where | Default | Effect |
+|---|---|---|---|
+| `RAG_PROMPT_LOGGING` | legal_rag | `full` | `full`, `metadata` (no prompt or evidence text) or `off` |
+| `RAG_PROMPT_LOG_MAX_BYTES` | legal_rag | 262144 | Larger captures are reduced to metadata and marked `omitted_size_limit` |
+| `PROMPT_LOG_CAPTURE` / `PROMPT_LOG_STORE_FULL` | legal_chat | true / true | Store prompt data at all / store full text (false keeps metadata only) |
+| `PROMPT_LOG_MAX_BYTES` | legal_chat | 262144 | Storage cap per chat row |
+| `PROMPT_LOG_RETENTION_DAYS` | legal_chat | unset | `php artisan prompts:prune` (scheduled daily when set) removes older prompt text |
+| `PROMPT_ANALYSIS_ENABLED` / `PROMPT_ANALYSIS_USERS` | legal_chat | true / empty | Turn the section on or off, with an optional e-mail allow-list |
+
+Known secrets (service tokens, LLM API keys, `Bearer …`, the app key) are redacted on both sides. "Compare with other mode" sends `comparison.history` (the captured history snapshot) to `/ask`. That run is returned to the chat backend and never stored by this service. The chat backend stores it as a separate row (`comparison_of_chat_id`) that stays out of the conversation and its history.
+
 ## 6. Knowledge Base & Ingestion Pipeline
 
 ### 6.1 Document Types

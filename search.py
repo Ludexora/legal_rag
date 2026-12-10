@@ -12,7 +12,7 @@ from config import (
     CASELAW_INDEX_PATH, CASELAW_CHUNKS_PATH, CASELAW_BM25_PATH,
     ACT_INDEX_PATH, ACT_RECORDS_PATH,
     CANDIDATE_K, TOP_K,
-    CASELAW_CANDIDATE_K, CASELAW_TOP_K,
+    CASELAW_CANDIDATE_K, CASELAW_TOP_K, RERANK_MIN_SCORE,
     ACT_CANDIDATE_K, ACT_SCORE_THRESHOLD, EVIDENCE_TOP_K,
 )
 
@@ -125,12 +125,17 @@ def _candidates(query: str, s: dict, k: int) -> list:
     bm25_scores = s["bm25"].get_scores(query.lower().split())
     bm25_top    = set(np.argsort(bm25_scores)[::-1][:k].tolist())
 
-    return [s["chunks"][i] for i in semantic_hits | bm25_top]
+    return [s["chunks"][i] for i in sorted(semantic_hits | bm25_top) if 0 <= i < len(s["chunks"])]
 
 
 # ── Hybrid search (existing explanation pipeline) ────────────────────────────
 
-def hybrid_search(query: str) -> list:
+def hybrid_search(query: str, min_score: float = RERANK_MIN_SCORE) -> list:
+    """Hybrid FAISS + BM25 candidates, reranked by the cross-encoder.
+
+    Only chunks whose reranker score (sigmoid, 0-1; same model and scale for statutes and
+    case law) reaches min_score are returned. Returned dicts are copies carrying rerank_score.
+    """
     statute_candidates = _candidates(query, store, CANDIDATE_K)
     caselaw_candidates = _candidates(query, caselaw_store, CASELAW_CANDIDATE_K) if caselaw_store else []
 
@@ -140,10 +145,14 @@ def hybrid_search(query: str) -> list:
 
     pairs  = [(query, _chunk_text(c)) for c in all_candidates]
     scores = reranker.predict(pairs)
-    ranked = sorted(zip(scores, all_candidates), key=lambda x: x[0], reverse=True)
+    ranked = [
+        {**(c if isinstance(c, dict) else {"text": c}), "rerank_score": round(float(score), 6)}
+        for score, c in sorted(zip(scores, all_candidates), key=lambda x: x[0], reverse=True)
+        if float(score) >= min_score
+    ]
 
-    statute_hits  = [c for _, c in ranked if not (isinstance(c, dict) and c.get("source") == "caselaw")]
-    caselaw_hits  = [c for _, c in ranked if isinstance(c, dict) and c.get("source") == "caselaw"]
+    statute_hits  = [c for c in ranked if c.get("source") != "caselaw"]
+    caselaw_hits  = [c for c in ranked if c.get("source") == "caselaw"]
 
     return statute_hits[:TOP_K] + caselaw_hits[:CASELAW_TOP_K]
 
