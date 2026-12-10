@@ -58,12 +58,15 @@ def fetch_law_with_context(node_id: str) -> dict:
     try:
         resp = _session.get(
             f"{API_BASE_URL}/api/v1/nodes/{node_id}/law-context",
-            timeout=30,
+            timeout=(3, 8),
         )
+        if resp.status_code in (404, 410):
+            return {"error": "missing"}
         resp.raise_for_status()
-        return resp.json()
-    except Exception:
-        return {}
+        result = resp.json()
+        return result if isinstance(result, dict) else {"error": "unavailable"}
+    except (requests.RequestException, ValueError):
+        return {"error": "unavailable"}
 
 
 def create_session(payload: dict) -> dict:
@@ -96,11 +99,12 @@ def update_session_title(session_id: str, title: str) -> dict:
         return {}
 
 
-def store_chat(session_id: str, user_message: str, ai_response: str) -> None:
+def store_chat(session_id: str, user_message: str, ai_response: str, metadata: dict | None = None) -> None:
     try:
         resp = _chat_session.post(
             f"{CLIENT_BASE_URL}/api/chat/sessions/{session_id}/chats",
-            json={"chat_session_id": session_id, "user_message": user_message, "ai_response": ai_response},
+            json={"chat_session_id": session_id, "user_message": user_message, "ai_response": ai_response,
+                  **(metadata or {})},
             headers=_identity_headers(),
             timeout=(5, 10),
         )

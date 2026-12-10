@@ -15,6 +15,12 @@ CANDIDATE_K = 20
 TOP_K = 3
 CASELAW_CANDIDATE_K = 15
 CASELAW_TOP_K = 3
+# Minimum bge-reranker-base score (sigmoid, 0-1) for a statute or case-law chunk to be used
+# as evidence in either chat mode. Measured on labelled fixtures (2026-12-10): off-topic
+# questions scored <= 0.0006, genuinely relevant pairs >= 0.0125. 0.005 sits in that gap.
+# It rejects off-topic questions; it does not remove same-topic noise. Re-validate on the
+# production corpus and override with RERANK_MIN_SCORE if needed (0 disables the cutoff).
+RERANK_MIN_SCORE = float(os.getenv("RERANK_MIN_SCORE", "0.005"))
 SUMMARIZE_THRESHOLD = 5
 
 # Discovery: act-level FAISS — how many acts to retrieve as candidates
